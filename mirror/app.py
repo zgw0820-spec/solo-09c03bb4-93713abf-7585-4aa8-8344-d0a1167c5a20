@@ -3,11 +3,16 @@
 支持通过查询参数模拟异常回包，供代理演示使用：
   delay=<秒>          整体延迟后才开始响应
   hang=<秒>           只回响应头，正文挂起指定秒数（测试"先到响应头不算成功"）
+  drip=<秒>           正文分段慢回：每一小段间隔 drip 秒（测试分段回包
+                      不延长代理的总时限）
   truncate=1          正文发一半直接断开（测试截断）
   status=<码>         返回非 200（测试主路报错）
 
 参数支持通用名（delay）和按角色前缀（primary_delay / backup_delay），
 带角色前缀的参数优先。
+
+另提供 GET /_internal/requests 查看本镜像最近收到的回源请求（演示/自测用，
+用于核对代理是否真的向该镜像发出了请求）。
 """
 from __future__ import annotations
 
@@ -15,6 +20,8 @@ import asyncio
 import json
 import os
 import time
+from collections import deque
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -23,6 +30,10 @@ ROLE = os.getenv("MIRROR_ROLE", "mirror")
 SERVICE_NAME = os.getenv("SERVICE_NAME", ROLE)
 
 app = FastAPI(title=f"device-status-mirror ({ROLE})")
+
+# 本镜像实际收到的回源请求记录（仅内存、最近 100 条），
+# 供 /_internal/requests 核对代理是否真的发起了该路请求。
+_request_log: deque[dict[str, Any]] = deque(maxlen=100)
 
 
 def _param(request: Request, name: str) -> str | None:
@@ -65,12 +76,30 @@ async def health() -> dict:
     return {"ok": True, "role": ROLE, "service": SERVICE_NAME}
 
 
+@app.get("/_internal/requests")
+async def internal_requests() -> dict:
+    """本镜像实际收到的回源请求（核对代理是否真的发出了该路请求）。"""
+    return {"role": ROLE, "requests": list(_request_log)}
+
+
 @app.get("/devices/{device_id}")
 async def get_device(device_id: str, request: Request):
     delay = _float_param(request, "delay")
     hang = _float_param(request, "hang")
+    drip = _float_param(request, "drip")
     truncate = _int_param(request, "truncate")
     status = _int_param(request, "status", default=200)
+
+    _request_log.append({
+        "ts": time.time(),
+        "device_id": device_id,
+        "query": str(request.url.query),
+        "delay": delay,
+        "hang": hang,
+        "drip": drip,
+        "truncate": truncate,
+        "status": status,
+    })
 
     if delay > 0:
         await asyncio.sleep(delay)
@@ -102,6 +131,23 @@ async def get_device(device_id: str, request: Request):
             yield payload.encode("utf-8")
 
         return StreamingResponse(hanging_stream(), media_type="application/json")
+
+    if drip > 0:
+        # 正文分段慢回：每一小段之间 sleep drip 秒。
+        # 每段本身都是很快的一次读，单次读超时不会触发；代理必须用
+        # 接单起算的总时限兜底，而不是被分段回包无限拉长。
+        raw = payload.encode("utf-8")
+        step = max(1, len(raw) // 6)
+        chunks = [raw[i:i + step] for i in range(0, len(raw), step)]
+
+        async def dripping_stream():
+            for index, chunk in enumerate(chunks):
+                if index:
+                    await asyncio.sleep(drip)
+                yield chunk
+
+        return StreamingResponse(
+            dripping_stream(), media_type="application/json")
 
     if truncate:
         # 只发半截 JSON 后直接断开连接。

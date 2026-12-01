@@ -71,7 +71,34 @@ wait
 echo "--- 占位请求结束后 ---"
 curl -sS "$BASE/health"; echo
 
-section "9. 调度轨迹（内部观测接口，记录最近请求走了哪条路、补发原因）"
+section "9. 排队交接：主路先成功时，排队备路退出、即使空出名额也不补发"
+echo "   A/B 占满 2 个备路名额（主路必败、备路分段慢回到总时限）；"
+echo "   C 的备路只能排队，但其主路 1.5s 先成功 → 排队备路必须撤销。"
+for i in 1 2; do
+  ( curl -sS -m 10 -o /dev/null -w "hold$i http_code=%{http_code}\n" \
+      "$BASE/devices/dev-q-$i?primary_delay=5&backup_drip=1.2" ) &
+done
+sleep 1.3
+echo "--- 名额占满（inflight=2, waiting 即将 +1）---"
+curl -sS "$BASE/health"; echo
+echo "--- C：主路 1.5s 成功立即返回；随后查轨迹确认备路 final=cancelled ---"
+curl -sS -m 10 -w '\n>>> http_code=%{http_code} total=%{time_total}s\n' \
+  "$BASE/devices/dev-q-c?primary_delay=1.5&backup_delay=0"
+wait
+echo "--- 备镜像实际请求里不应出现 dev-q-c（排队备路从未发出）---"
+curl -sS "http://localhost:8002/_internal/requests" \
+  | python3 -c 'import sys,json; d=json.load(sys.stdin); print([x["device_id"] for x in d["requests"]])' 2>/dev/null \
+  || echo "(直连备镜像 :8002 失败，可改看代理 /_internal/traces)"
+echo
+
+section "10. 分段慢回包不延长总时限：备路每 1.2s 发一小段，整体远超 3s"
+echo "    代理必须在接单起算的 3s 处取消本地回源并返回 504，名额随即释放。"
+curl -sS -m 10 -w '\n>>> http_code=%{http_code} total=%{time_total}s\n' \
+  "$BASE/devices/dev-drip?primary_delay=5&backup_drip=1.2"
+echo "--- 名额状态（应 inflight=0, waiting=0）---"
+curl -sS "$BASE/health"; echo
+
+section "11. 调度轨迹（内部观测接口，记录最近请求走了哪条路、补发原因）"
 curl -sS "$BASE/_internal/traces" | python3 -m json.tool 2>/dev/null \
   || curl -sS "$BASE/_internal/traces"
 echo

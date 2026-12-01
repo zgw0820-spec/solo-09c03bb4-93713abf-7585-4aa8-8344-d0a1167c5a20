@@ -6,13 +6,18 @@
    有名额就向备镜像补发一次；
 3. 只有先收齐且能解析的 HTTP 200 JSON 才算成功——响应头先到、正文截断、
    非 200、JSON 解析失败都不算；
-4. 到总时限仍无完整结果则返回 504 超时；
+4. 到总时限仍无完整结果则返回 504 超时；整段回源（含分段慢回包）都包在
+   接单起算的统一 deadline 内，分段回包不延长时限；
 5. 备路有全局在途上限，名额在本地回源结束（成功/失败/取消）后才释放，
-   即使客户端已通过主路拿到结果；名额用完时主路照常工作。
+   即使客户端已通过主路拿到结果；名额用完时主路照常工作；
+6. 主路先成功就立即返回：已在途的备路继续跑完，仍在排队、尚未拿到名额的
+   备路直接退出排队，即使此刻空出名额也不再补发；排队等待同样受总时限约束，
+   到期未拿到名额的查询退出后，名额交给仍在等且未到期的查询补发。
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from contextlib import asynccontextmanager
 from typing import Any
@@ -75,11 +80,21 @@ async def fetch_mirror(
         url = f"{url}?{query_string}"
 
     try:
-        # timeout 取剩余时限：两路共用同一个 deadline
-        resp = await client.get(
-            url,
-            timeout=min(remaining, config.UPSTREAM_HTTP_TIMEOUT),
-        )
+        # 整段回源（建连 + 收头 + 读完整个正文）统一包在接单起算的剩余时限内。
+        # httpx 的 float timeout 只约束"单次" socket 读：分段慢回包每一段都
+        # 在读超时内返回时，整体耗时可以无限拉长。这里用 wait_for 按绝对
+        # deadline 兜底——分段回包不会延长总时限，到点取消本地回源。
+        async def _do_get() -> httpx.Response:
+            return await client.get(
+                url,
+                timeout=min(remaining, config.UPSTREAM_HTTP_TIMEOUT),
+            )
+
+        resp = await asyncio.wait_for(_do_get(), timeout=remaining)
+    except asyncio.TimeoutError:
+        raise UpstreamFailure(
+            f"total deadline exceeded after {remaining:.3f}s "
+            "(incl. slow/chunked body)")
     except httpx.HTTPError as exc:
         # 连接错误、读超时、正文截断导致的读错误都在这里
         raise UpstreamFailure(f"{type(exc).__name__}: {exc}") from exc
@@ -152,6 +167,9 @@ async def proxy_device(device_id: str, request: Request):
 
     backup_task: asyncio.Task | None = None
     backup_launched = False
+    # 备路是否已实际拿到名额（区分"仍在排队"与"已在途"），
+    # 主路先成功时只撤销仍在排队、尚未发起的备路。
+    backup_slot_acquired = False
 
     def _backup_done(task: asyncio.Task) -> None:
         # 消费后台任务异常，避免 "Task exception was never retrieved"；
@@ -168,8 +186,11 @@ async def proxy_device(device_id: str, request: Request):
     async def launch_backup(reason: str) -> None:
         """补发一次备路；名额获取本身也受总时限约束。
 
-        名额耗尽时任务在信号量上排队（不影响主路），到总时限仍拿不到
-        名额会被取消。
+        名额耗尽时任务在信号量上排队（不影响主路）。排队有两种退出方式：
+        1. 到总时限仍拿不到名额 → 等待超时，退出排队、不补发；
+        2. 主路先成功 → 代理取消本任务，未拿到名额则直接退出排队，
+           即使此时刚好空出名额也不再补发。
+        已拿到名额（已在途）的备路不受影响，继续收包到结束或总时限。
         """
         nonlocal backup_task, backup_launched
         if backup_launched:
@@ -182,12 +203,22 @@ async def proxy_device(device_id: str, request: Request):
         }
 
         async def run_backup() -> dict[str, Any]:
-            # 名额在整个本地回源期间占用，结束（含异常/取消）后才释放
-            async with backup_limiter.acquire_slot():
-                return await fetch_mirror(
-                    client, config.BACKUP_URL, device_id,
-                    request.url.query, deadline,
-                )
+            nonlocal backup_slot_acquired
+            wait_remaining = deadline - loop.time()
+            try:
+                # 名额在整个本地回源期间占用，结束（含异常/取消）后才释放；
+                # 排队等待同样受接单起算的总时限约束。
+                async with backup_limiter.acquire_slot(
+                        wait_timeout=wait_remaining):
+                    backup_slot_acquired = True
+                    return await fetch_mirror(
+                        client, config.BACKUP_URL, device_id,
+                        request.url.query, deadline,
+                    )
+            except asyncio.TimeoutError as exc:
+                # 排队等到总时限仍无名额：退出排队，不发起回源
+                raise UpstreamFailure(
+                    "backup slot wait exceeded total deadline") from exc
 
         backup_task = asyncio.create_task(run_backup(), name="backup-fetch")
         backup_task.add_done_callback(_backup_done)
@@ -235,9 +266,25 @@ async def proxy_device(device_id: str, request: Request):
                 }
                 trace["result"] = "primary"
                 trace["elapsed_ms"] = trace["primary"]["elapsed_ms"]
+
+                # 主路先成功：立即返回。尚未拿到名额（仍在排队）的备路
+                # 退出排队——即使此刻正好空出名额也不再补发；已在途的备路
+                # 不取消，继续收包（沿用接单起算的总时限），其名额等本地
+                # 回源实际结束才释放。
+                if (backup_task is not None
+                        and not backup_slot_acquired
+                        and not backup_task.done()):
+                    # 取消后等待任务收尾：done 回调会把轨迹 final 记为
+                    # cancelled；限流器负责干净退出排队（不占名额、不补发）。
+                    backup_task.cancel()
+                    with contextlib.suppress(
+                        asyncio.CancelledError,
+                        asyncio.TimeoutError,
+                        UpstreamFailure,
+                    ):
+                        await asyncio.wait_for(backup_task, timeout=0.5)
+
                 _record(trace)
-                # 不取消已在途的备路：名额必须等本地回源结束才释放，
-                # 它会自然跑完或在总时限处被兜底（后台任务）。
                 return JSONResponse(
                     content=data,
                     headers={

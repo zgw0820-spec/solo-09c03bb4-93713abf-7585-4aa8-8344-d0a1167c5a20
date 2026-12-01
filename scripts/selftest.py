@@ -11,6 +11,9 @@
   T7 备路限额：并发 3 个请求，在途上限 2、第 3 个排队，结束后名额释放
   T8 客户端已拿主路结果后，备路名额仍占用到本地回源结束才释放
   T9 名额用完时主路照常工作
+  T11 主路先成功时，仍在排队的备路退出排队、即使空出名额也不补发
+  T12 分段慢回包不延长总时限：备路 drip 超过总时限仍按 deadline 取消、释放名额
+  T13 名额交接：占名额查询结束释放后，仍在等且未到期的查询能拿到名额补发
 """
 from __future__ import annotations
 
@@ -251,6 +254,114 @@ async def main() -> int:
             check("T9c 占名额请求最终 504",
                   all(x.status_code == 504 for x in hres),
                   f"codes={[x.status_code for x in hres]}")
+
+            def backup_seen(device: str) -> bool:
+                """备镜像是否真的收到过该设备的回源请求。"""
+                r2 = httpx.get(
+                    f"http://127.0.0.1:{h.p_backup}/_internal/requests",
+                    timeout=3.0)
+                devs = {x["device_id"] for x in r2.json()["requests"]}
+                return device in devs
+
+            # T11 + T13 排队交接（名额上限 2）：
+            #   hold A/B 占满 2 个名额（主路必败、备路 drip 到总时限）；
+            #   T11  请求 C 的备路只能排队，其主路约 1.55s 先成功 →
+            #        排队备路必须退出，即使随后空出名额也不补发；
+            #   T13  请求 D 约在 t+1.2s 进入，备路也排队；A/B 在 3s 处
+            #        释放名额时 D 仍在自己的总时限内 → 应拿到名额补发并成功。
+            async def hold_ab(i: int) -> httpx.Response:
+                return await c.get(f"/devices/dev-handover-{i}", params={
+                    "primary_delay": 5,
+                    "backup_drip": 1.2,   # 分段慢回，整体远超总时限
+                })
+
+            async def t11() -> httpx.Response:
+                return await c.get("/devices/dev-abandon-1", params={
+                    # 补发在 1s 窗口后发生；主路 1.55s 成功，
+                    # 此时备路仍在排队、名额尚未释放
+                    "primary_delay": 1.55,
+                    "backup_delay": 0,
+                })
+
+            async def t13() -> httpx.Response:
+                return await c.get("/devices/dev-handoff-d", params={
+                    "primary_delay": 5,    # 主路必败
+                    "backup_delay": 0.3,
+                })
+
+            t0 = time.time()
+            ab = [asyncio.create_task(hold_ab(i)) for i in range(2)]
+            await asyncio.sleep(1.15)      # 等 A/B 的备路补发并占满名额
+            s_full = (await c.get("/health")).json()["backup_limiter"]
+            t11_task = asyncio.create_task(t11())
+            t11_started = time.time()
+            # D 也在名额占满期间进入排队（接单时刻 ≈ t+1.2s，deadline ≈ t+4.2s），
+            # 用于验证 A/B 在 t≈3s 释放名额后、仍未到期的 D 能接着补发
+            t13_task = asyncio.create_task(t13())
+            # 轮询等待 C/D 的补发（1s 窗口后发生）进入排队
+            s_queue = s_full
+            for _ in range(25):
+                await asyncio.sleep(0.08)
+                s_queue = (await c.get("/health")).json()["backup_limiter"]
+                if s_queue["waiting"] >= 2:
+                    break
+            check("T11a 备路名额占满、C/D 的备路在排队",
+                  s_full["inflight"] == 2 and s_queue["waiting"] >= 2,
+                  f"full={s_full} queue={s_queue}")
+
+            r11 = await t11_task
+            el11 = time.time() - t11_started
+            check("T11b 主路先成功，C 立即走主路返回",
+                  r11.status_code == 200
+                  and r11.headers.get("x-upstream") == "primary"
+                  and el11 < 2.2,
+                  f"code={r11.status_code} "
+                  f"upstream={r11.headers.get('x-upstream')} elapsed={el11:.2f}s")
+
+            # A/B 在 t≈3s 到总时限、取消 drip 并释放名额；
+            # D 接单于 t≈1.2s，释放时（t≈3s）仍在自己的 3s 总时限内
+            r_ab = await asyncio.gather(*ab)
+            check("T13a 占名额的 A/B 均 504（分段回包未延长总时限）",
+                  all(x.status_code == 504 for x in r_ab),
+                  f"codes={[x.status_code for x in r_ab]}")
+            r13 = await t13_task
+            el13 = time.time() - t0
+            check("T13b 名额释放后，未到期的 D 拿到名额补发并成功",
+                  r13.status_code == 200
+                  and r13.headers.get("x-upstream") == "backup"
+                  and el13 < TOTAL_TIMEOUT + 1.5,
+                  f"code={r13.status_code} "
+                  f"upstream={r13.headers.get('x-upstream')} elapsed={el13:.2f}s")
+
+            # 等所有在途任务收尾，再核对备镜像实际收到的请求
+            await asyncio.sleep(3.4)
+            s_end = (await c.get("/health")).json()["backup_limiter"]
+            check("T13c 结束后名额全部释放",
+                  s_end["inflight"] == 0 and s_end["waiting"] == 0, str(s_end))
+            check("T11c C 的排队备路从未发出（备镜像无该设备请求）",
+                  not backup_seen("dev-abandon-1"))
+            check("T13d D 的备路确实发出（备镜像有该设备请求）",
+                  backup_seen("dev-handoff-d"))
+            check("T13e A/B 的备路确实发出过（名额曾被真实占用）",
+                  all(backup_seen(f"dev-handover-{i}") for i in range(2)))
+
+            # T12 分段慢回包不延长总时限：备路 drip 每段 1s、共 6 段，
+            # 整体要 5s+，但代理必须在接单起算的 3s 处取消并返回 504
+            t0 = time.time()
+            r = await c.get("/devices/dev-drip-1", params={
+                "primary_delay": 5,
+                "backup_drip": 1.0,
+            })
+            el12 = time.time() - t0
+            check("T12 分段慢回包不延长总时限，约 3s 即 504",
+                  r.status_code == 504
+                  and TOTAL_TIMEOUT - 0.3 < el12 < TOTAL_TIMEOUT + 0.8,
+                  f"code={r.status_code} elapsed={el12:.2f}s")
+            await asyncio.sleep(0.4)
+            s_drip = (await c.get("/health")).json()["backup_limiter"]
+            check("T12b 到期取消本地回源后名额立即释放",
+                  s_drip["inflight"] == 0 and s_drip["waiting"] == 0,
+                  str(s_drip))
 
             # 轨迹检查
             tr = (await c.get("/_internal/traces")).json()
